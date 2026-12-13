@@ -11,6 +11,8 @@ from typing import Protocol
 import numpy as np
 
 from app.chunker import Chunk
+from app.config import DEFAULT_EMBEDDING_MODEL
+from app.retry import call_with_retry
 
 
 class Embedder(Protocol):
@@ -30,7 +32,7 @@ class Embedder(Protocol):
 class GeminiEmbedder:
     """Multilingual embedder backed by the Gemini API (free tier)."""
 
-    def __init__(self, api_key: str, model_name: str = "gemini-embedding-001", batch_size: int = 20) -> None:
+    def __init__(self, api_key: str, model_name: str = DEFAULT_EMBEDDING_MODEL, batch_size: int = 20) -> None:
         if not api_key:
             raise ValueError("GEMINI_API_KEY is required to compute embeddings.")
         from google import genai
@@ -45,10 +47,12 @@ class GeminiEmbedder:
         vectors: list[list[float]] = []
         for start in range(0, len(texts), self.batch_size):
             batch = texts[start : start + self.batch_size]
-            result = self._client.models.embed_content(
-                model=self.model_name,
-                contents=batch,
-                config=types.EmbedContentConfig(task_type=task_type),
+            result = call_with_retry(
+                lambda batch=batch: self._client.models.embed_content(
+                    model=self.model_name,
+                    contents=batch,
+                    config=types.EmbedContentConfig(task_type=task_type),
+                )
             )
             vectors.extend(embedding.values for embedding in result.embeddings)
         return vectors

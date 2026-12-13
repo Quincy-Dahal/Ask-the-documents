@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
@@ -10,8 +11,11 @@ from fastapi import FastAPI, HTTPException
 from app.chunker import load_and_chunk_documents
 from app.config import Settings
 from app.rag import GeminiAnswerGenerator, RAGPipeline
+from app.retry import UpstreamUnavailableError
 from app.schemas import AskRequest, AskResponse, HealthResponse
 from app.vector_store import GeminiEmbedder, VectorStore
+
+logger = logging.getLogger(__name__)
 
 
 def build_pipeline(settings: Settings) -> tuple[VectorStore, RAGPipeline]:
@@ -80,8 +84,20 @@ def create_app(
         active_pipeline: RAGPipeline = app.state.pipeline
         try:
             return active_pipeline.ask(question)
+        except UpstreamUnavailableError as exc:
+            # Rate limited or model overloaded even after retries: tell the client to retry later.
+            logger.warning("Upstream model unavailable: %s", exc)
+            raise HTTPException(
+                status_code=503,
+                detail="The answering service is busy right now. Please try again shortly.",
+                headers={"Retry-After": "10"},
+            ) from exc
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Failed to answer question: {exc}") from exc
+            # Log the full error server-side; never leak internals to the client.
+            logger.exception("Unexpected error while answering question")
+            raise HTTPException(
+                status_code=500, detail="Failed to answer the question due to an internal error."
+            ) from exc
 
     return app
 
