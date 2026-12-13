@@ -10,12 +10,33 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
 import httpx
+
+
+NUMBER_RE = re.compile(r"\d+(?::\d+)?")
+
+
+def expected_facts(expected_answer: str) -> list[str]:
+    """Pull the key figures (prices, days, times) out of an expected answer.
+
+    Text in parentheses and anything after "Note:" is extra context for the
+    reader, not something the system must say, so it is ignored.
+    """
+    core = re.sub(r"\([^)]*\)", " ", expected_answer)
+    core = core.split("Note:")[0]
+    return NUMBER_RE.findall(core)
+
+
+def answer_contains_facts(answer: str, facts: list[str]) -> bool:
+    """True if every expected figure appears as a whole number/time in the answer."""
+    found = set(NUMBER_RE.findall(answer.replace(",", "")))
+    return all(fact in found for fact in facts)
 
 
 def _query_http(base_url: str, question: str) -> dict[str, Any]:
@@ -48,6 +69,7 @@ def evaluate(
     answerable_hits = 0
     source_hits = 0
     top1_source_hits = 0
+    content_hits = 0
 
     for item in questions:
         qid = item["id"]
@@ -71,13 +93,18 @@ def evaluate(
         if expected_answerable:
             source_ok = expected_doc in got_sources
             top1_ok = bool(got_sources) and got_sources[0] == expected_doc
+            facts = expected_facts(item["expected_answer"])
+            content_ok = answerable_ok and answer_contains_facts(got_answer, facts)
         else:
             source_ok = len(got_sources) == 0
             top1_ok = source_ok
+            facts = []
+            content_ok = answerable_ok  # correct behaviour is to abstain
 
         answerable_hits += int(answerable_ok)
         source_hits += int(source_ok)
         top1_source_hits += int(top1_ok)
+        content_hits += int(content_ok)
 
         rows.append(
             {
@@ -90,6 +117,8 @@ def evaluate(
                 "got_docs": ", ".join(got_sources) if got_sources else "—",
                 "answerable_ok": answerable_ok,
                 "source_ok": source_ok,
+                "content_ok": content_ok,
+                "facts": facts,
                 "latency_ms": latency_ms,
             }
         )
@@ -98,12 +127,13 @@ def evaluate(
     print(f"\nEvaluation Results ({total} questions)")
     print("=" * 72)
     for row in rows:
-        status = "PASS" if (row["answerable_ok"] and row["source_ok"]) else "CHECK"
+        status = "PASS" if _row_ok(row) else "CHECK"
         print(
             f"[{status}] {row['id']} ({row['language']}, {row['latency_ms']} ms)\n"
             f"  Q: {row['question']}\n"
             f"  Expected: {row['expected_answer']}\n"
             f"  Actual:   {row['actual_answer']}\n"
+            f"  Facts:    expected {row['facts'] or '(abstain)'} -> {'found' if row['content_ok'] else 'MISSING'}\n"
             f"  Source:   expected={row['expected_doc']} | got={row['got_docs']}\n"
         )
 
@@ -111,6 +141,7 @@ def evaluate(
     print(f"Answerable accuracy : {answerable_hits}/{total}")
     print(f"Source doc hit@5    : {source_hits}/{total}")
     print(f"Source doc hit@1    : {top1_source_hits}/{total}")
+    print(f"Answer content      : {content_hits}/{total}  (expected figures present)")
     print("-" * 72)
 
     print("\nMarkdown table for README.md:\n")
@@ -119,12 +150,16 @@ def evaluate(
     for row in rows:
         safe_q = row["question"].replace("|", "\\|")
         safe_a = row["actual_answer"].replace("\n", " ").replace("|", "\\|")
-        verdict = "Yes" if (row["answerable_ok"] and row["source_ok"]) else "Review"
+        verdict = "Yes" if _row_ok(row) else "Review"
         print(
             f"| {row['id']} | {row['language']} | {safe_q} | {safe_a} | {row['got_docs']} | {verdict} |"
         )
 
-    return 0 if (answerable_hits == total and source_hits == total) else 1
+    return 0 if all(_row_ok(row) for row in rows) else 1
+
+
+def _row_ok(row: dict[str, Any]) -> bool:
+    return bool(row["answerable_ok"] and row["source_ok"] and row["content_ok"])
 
 
 def main() -> None:
