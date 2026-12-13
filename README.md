@@ -1,4 +1,4 @@
-# Ask the Documents — Tavor Trail Gear
+# Ask the Documents - Tavor Trail Gear
 
 A lightweight multilingual (English & Hebrew) RAG service built with **FastAPI** and the **Google Gemini API (free tier)** that answers shopper questions strictly from Tavor Trail Gear's help-centre documents and cites the exact source passages.
 
