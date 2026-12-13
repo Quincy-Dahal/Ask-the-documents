@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Protocol
 
 from pydantic import BaseModel, Field
 
 from app.chunker import Chunk
+from app.config import DEFAULT_LLM_MODEL
+from app.retry import call_with_retry
 from app.schemas import AskResponse, Source
 from app.vector_store import VectorStore
+
+logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = """You are the customer-support assistant for Tavor Trail Gear, an outdoor equipment store.
 
@@ -17,9 +22,10 @@ Answer the customer's question using ONLY the numbered document passages provide
 Rules you must strictly follow:
 1. Grounding: Use ONLY facts explicitly stated in the provided passages. Never invent prices, policies, hours, or details that are not in the passages.
 2. Language: Always write `answer` in the EXACT same language as the customer's question (English if the question is in English, Hebrew if the question is in Hebrew), even when the relevant passage is in the other language.
-3. Unanswerable questions: If the passages do not contain the specific information required to answer the question, set `answerable` to false, set `used_source_indices` to an empty list [], and explain clearly in the question's language that the store documents do not contain that information. Do NOT guess.
-4. Conciseness: Keep `answer` short, direct, and helpful (1 to 3 sentences). Include all specific numbers, currencies, or conditions asked for.
-5. Citations: When `answerable` is true, return `used_source_indices` containing the 1-based numbers of ONLY the passages you actually relied on, ordered most relevant first (at most 5).
+3. Unanswerable questions: If the passages contain NONE of the information the question asks for, set `answerable` to false, set `used_source_indices` to an empty list [], and explain clearly in the question's language that the store documents do not contain that information. Do NOT guess.
+4. Partly answerable questions: If the question has several parts and the passages answer at least one of them, set `answerable` to true, answer the parts you can, and state plainly which part the store documents do not cover. Never fill the missing part with a guess.
+5. Conciseness: Keep `answer` short, direct, and helpful (1 to 3 sentences). Include all specific numbers, currencies, or conditions asked for.
+6. Citations: When `answerable` is true, return `used_source_indices` containing the 1-based numbers of ONLY the passages you actually relied on, ordered most relevant first (at most 5).
 """
 
 
@@ -44,7 +50,7 @@ class AnswerGenerator(Protocol):
 class GeminiAnswerGenerator:
     """Grounded structured-output generator backed by Gemini Flash (free tier)."""
 
-    def __init__(self, api_key: str, model_name: str = "gemini-3.5-flash") -> None:
+    def __init__(self, api_key: str, model_name: str = DEFAULT_LLM_MODEL) -> None:
         if not api_key:
             raise ValueError("GEMINI_API_KEY is required to generate answers.")
         from google import genai
@@ -64,15 +70,17 @@ class GeminiAnswerGenerator:
             f"Retrieved document passages:\n{formatted_passages}"
         )
 
-        response = self._client.models.generate_content(
-            model=self.model_name,
-            contents=user_prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=SYSTEM_PROMPT,
-                temperature=0.0,
-                response_mime_type="application/json",
-                response_schema=LLMAnswer,
-            ),
+        response = call_with_retry(
+            lambda: self._client.models.generate_content(
+                model=self.model_name,
+                contents=user_prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=SYSTEM_PROMPT,
+                    temperature=0.0,
+                    response_mime_type="application/json",
+                    response_schema=LLMAnswer,
+                ),
+            )
         )
 
         if getattr(response, "parsed", None) is not None and isinstance(response.parsed, LLMAnswer):
@@ -119,8 +127,16 @@ class RAGPipeline:
             if len(selected_sources) >= 5:
                 break
 
-        # Fallback: if the model answered true but omitted indices, return the top retrieved chunk.
+        # Fallback: the model said answerable=true but gave no valid passage indices.
+        # We still cite the top retrieved chunk so `sources` is never empty for an
+        # answer, but log it: this citation was chosen by retrieval, not by the model.
         if not selected_sources and passages:
+            logger.warning(
+                "LLM marked question answerable but cited no valid passages "
+                "(indices=%s); falling back to top retrieved chunk %s",
+                llm_result.used_source_indices,
+                passages[0].chunk_id,
+            )
             top_chunk = passages[0]
             selected_sources.append(Source(document=top_chunk.document, passage=top_chunk.text))
 
