@@ -44,7 +44,7 @@ pytest
 
 ## Results
 
-Evaluation run via `python eval.py` (**Answerable accuracy: 6/6**, **Source doc hit@5: 6/6**, **Source doc hit@1: 6/6**):
+Evaluation run via `python eval.py` (**Answerable accuracy: 6/6**, **Source doc hit@5: 6/6**, **Source doc hit@1: 6/6**). A row counts as correct only if the `answerable` flag is right, the expected source document is cited, and every key figure from `expected_answer` (prices, days, times) appears in the answer; side notes in brackets are ignored:
 
 | ID | Lang | Question | System Answer | Source Doc | Correct? |
 |---|---|---|---|---|---|
@@ -66,8 +66,8 @@ Evaluation run via `python eval.py` (**Answerable accuracy: 6/6**, **Source doc 
 
 - **Corpus scale:** The in-memory NumPy index is ideal for hundreds or a few thousand chunks, but for tens of thousands of documents or multi-tenant Shopify stores I would swap `VectorStore` for a persistent vector database (such as `pgvector` or Qdrant).
 - **Hybrid search & reranking:** Pure dense retrieval works well on semantic and cross-lingual queries, but adding BM25 lexical search (Reciprocal Rank Fusion) and a multilingual cross-encoder reranker would improve exact SKU, model-name, and policy-code lookups.
-- **Evaluation coverage:** `eval.py` verifies `answerable` accuracy and source-document retrieval automatically, while semantic correctness of free-text answers is checked manually (or could be automated with an LLM-as-judge rubric and a larger unseen test set).
-- **Rate limits & retries:** Free-tier API calls can occasionally hit transient rate limits; adding exponential backoff and request-level caching would make the service more resilient under burst traffic.
+- **Evaluation coverage:** `eval.py` checks the `answerable` flag, the cited source document and the key figures in each answer. It does not judge wording or completeness beyond those figures; an LLM-as-judge rubric and a larger unseen test set would cover that.
+- **Rate limits:** Gemini calls retry 429/5xx errors with exponential backoff, and `/ask` returns `503` with `Retry-After` if the API is still unavailable. Under sustained burst traffic, a response cache for repeated questions and a request queue would help further.
 
 ## Time spent
 
